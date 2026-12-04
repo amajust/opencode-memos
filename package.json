@@ -1,0 +1,9 @@
+{
+  "name": "opencode-memory-sync",
+  "version": "0.1.0",
+  "description": "Auto-sync opencode sessions to a MemOS project on session idle.",
+  "type": "module",
+  "main": "index.ts",
+  "license": "MIT",
+  "keywords": ["opencode", "plugin", "memos", "memory", "automation"]
+}
