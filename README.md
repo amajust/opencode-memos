@@ -341,9 +341,9 @@ git push --follow-tags
 **GitHub Actions** (in `.github/workflows/`):
 
 - `ci.yml` — on push/PR: bundles with esbuild, verifies the default export, and runs `npm pack --dry-run`.
-- `release.yml` — on `v*` tags (or manual dispatch): builds and runs `npm publish --access public`.
+- `release.yml` — on `v*` tags (or manual dispatch): builds and runs `npm publish --access public` via **npm Trusted Publishing (OIDC)** — no token.
 
-To enable automated publishing, add a repo secret **`NPM_TOKEN`** (an npm Automation token). No Actions are required for installation — they only automate validation and publishing.
+To enable automated publishing, register a **Trusted Publisher** on npm for `@9to9/opencode-memos`: package **Settings → Trusted publishing → GitHub Actions**, user `amajust`, repo `opencode-memos`, workflow `release.yml`. No `NPM_TOKEN` secret is needed. No Actions are required for installation — they only automate validation and publishing.
 
 ---
 
