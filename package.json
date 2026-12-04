@@ -1,9 +1,45 @@
 {
   "name": "opencode-memory-sync",
   "version": "0.1.0",
-  "description": "Auto-sync opencode sessions to a MemOS project on session idle.",
+  "description": "Persistent memory for opencode: recalls from and adds to MemOS Cloud (lifecycle plugin).",
   "type": "module",
-  "main": "index.ts",
+  "main": "dist/index.js",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "index.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "npx -y esbuild index.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/index.js",
+    "prepublishOnly": "npm run build",
+    "check": "node --input-type=module -e \"import('./index.ts').then(m=>{if(typeof m.default!=='function'){console.error('missing default export');process.exit(1)};console.log('plugin ok')})\""
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "plugin",
+    "memos",
+    "memory",
+    "automation",
+    "ai"
+  ],
   "license": "MIT",
-  "keywords": ["opencode", "plugin", "memos", "memory", "automation"]
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/amajust/opencode-memory-sync.git"
+  },
+  "homepage": "https://github.com/amajust/opencode-memory-sync#readme",
+  "bugs": {
+    "url": "https://github.com/amajust/opencode-memory-sync/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  }
 }

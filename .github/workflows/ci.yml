@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Bundle plugin
+        run: npx -y esbuild index.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/index.js
+
+      - name: Verify default export
+        run: node --input-type=module -e "import('./dist/index.js').then(m=>{if(typeof m.default!=='function'){console.error('missing default export');process.exit(1)};console.log('plugin ok')})"
+
+      - name: npm pack (dry run)
+        run: npm pack --dry-run

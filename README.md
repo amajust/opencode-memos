@@ -99,7 +99,29 @@ No npm dependencies.
 
 ## Installation
 
-Add the plugin to `~/.config/opencode/opencode.json` (or a project `opencode.json`):
+### Option A — npm (recommended for everyone else)
+
+Install from the npm registry (name on npm: `opencode-memory-sync`) and reference it by package name in `~/.config/opencode/opencode.json` (or a project `opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": [
+    [
+      "opencode-memory-sync",
+      {
+        "match": ["kirimwa"],
+        "knowledgebaseIds": ["base-xxxxxxxx"],
+        "tags": ["kirimwa", "opencode"]
+      }
+    ]
+  ]
+}
+```
+
+Pin a version with `"opencode-memory-sync@0.1.0"`.
+
+### Option B — local file (development / private)
 
 ```json
 {
@@ -116,6 +138,8 @@ Add the plugin to `~/.config/opencode/opencode.json` (or a project `opencode.jso
   ]
 }
 ```
+
+> Prefer a stable location (clone somewhere permanent) — the `file://` path must resolve after a restart.
 
 Then **restart opencode** (plugins load at startup; config is not hot-reloaded).
 
@@ -288,6 +312,38 @@ node --input-type=module -e "import('file://'"$PWD"'/index.ts').then(m=>console.
 It should print `function`.
 
 Hooks rely on the `@opencode-ai/plugin` types but do **not** import them at runtime (type-only), so no install is needed inside this repo.
+
+---
+
+## Distribution / maintainers
+
+**Build the publishable bundle** (plain ESM `dist/index.js`, so both opencode and normal Node consumers can import it):
+
+```bash
+npm run build          # npx esbuild ... -> dist/index.js
+npm pack               # produces opencode-memory-sync-X.Y.Z.tgz
+```
+
+`package.json` points `main`/`exports` at `dist/index.js` and `prepublishOnly` builds automatically before publish.
+
+**Publish to npm** (pick one):
+
+```bash
+# manual
+npm login
+npm publish --access public
+
+# or: bump version, tag, push — the Release workflow publishes
+npm version patch        # creates vX.Y.Z tag
+git push --follow-tags
+```
+
+**GitHub Actions** (in `.github/workflows/`):
+
+- `ci.yml` — on push/PR: bundles with esbuild, verifies the default export, and runs `npm pack --dry-run`.
+- `release.yml` — on `v*` tags (or manual dispatch): builds and runs `npm publish --access public`.
+
+To enable automated publishing, add a repo secret **`NPM_TOKEN`** (an npm Automation token). No Actions are required for installation — they only automate validation and publishing.
 
 ---
 
