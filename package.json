@@ -1,6 +1,6 @@
 {
   "name": "@9to9/opencode-memos",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Persistent memory for opencode: recalls from and adds to MemOS Cloud (lifecycle plugin).",
   "type": "module",
   "main": "dist/index.js",
