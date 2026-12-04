@@ -1,6 +1,6 @@
 // @ts-nocheck
 /**
- * opencode-memory-sync
+ * @9to9/opencode-memos
  *
  * opencode equivalent of the official MemOS Cloud lifecycle plugin:
  *   - Recall:   experimental.chat.system.transform -> POST /search/memory -> inject context

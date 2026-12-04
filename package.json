@@ -1,5 +1,5 @@
 {
-  "name": "opencode-memory-sync",
+  "name": "@9to9/opencode-memos",
   "version": "0.1.0",
   "description": "Persistent memory for opencode: recalls from and adds to MemOS Cloud (lifecycle plugin).",
   "type": "module",
@@ -30,11 +30,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/amajust/opencode-memory-sync.git"
+    "url": "git+https://github.com/amajust/opencode-memos.git"
   },
-  "homepage": "https://github.com/amajust/opencode-memory-sync#readme",
+  "homepage": "https://github.com/amajust/opencode-memos#readme",
   "bugs": {
-    "url": "https://github.com/amajust/opencode-memory-sync/issues"
+    "url": "https://github.com/amajust/opencode-memos/issues"
   },
   "publishConfig": {
     "access": "public"

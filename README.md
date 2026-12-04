@@ -1,4 +1,4 @@
-# opencode-memory-sync
+# @9to9/opencode-memos
 
 > Persistent memory for [opencode](https://opencode.ai) — automatically **recalls** relevant memories before each prompt and **stores** new conversation turns after each run, backed by [MemOS Cloud](https://memos.memtensor.cn).
 
@@ -31,7 +31,7 @@ This is the **opencode** counterpart to the official MemOS Cloud lifecycle plugi
 
 LLM sessions are stateless. Without memory, every new opencode session starts from zero — it forgets decisions, IDs, deploy steps, and preferences from yesterday.
 
-`opencode-memory-sync` fixes that:
+`@9to9/opencode-memos` fixes that:
 
 - **Recall** — before the model answers, it searches your MemOS project for memories relevant to the current message and injects them into the system context.
 - **Add** — when the session goes idle, it sends the new turns to MemOS, which extracts durable memories server-side.
@@ -101,14 +101,14 @@ No npm dependencies.
 
 ### Option A — npm (recommended for everyone else)
 
-Install from the npm registry (name on npm: `opencode-memory-sync`) and reference it by package name in `~/.config/opencode/opencode.json` (or a project `opencode.json`):
+Install from the npm registry (name on npm: `@9to9/opencode-memos`) and reference it by package name in `~/.config/opencode/opencode.json` (or a project `opencode.json`):
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
   "plugin": [
     [
-      "opencode-memory-sync",
+      "@9to9/opencode-memos",
       {
         "match": ["kirimwa"],
         "knowledgebaseIds": ["base-xxxxxxxx"],
@@ -119,7 +119,7 @@ Install from the npm registry (name on npm: `opencode-memory-sync`) and referenc
 }
 ```
 
-Pin a version with `"opencode-memory-sync@0.1.0"`.
+Pin a version with `"@9to9/opencode-memos@0.1.0"`.
 
 ### Option B — local file (development / private)
 
@@ -321,7 +321,7 @@ Hooks rely on the `@opencode-ai/plugin` types but do **not** import them at runt
 
 ```bash
 npm run build          # npx esbuild ... -> dist/index.js
-npm pack               # produces opencode-memory-sync-X.Y.Z.tgz
+npm pack               # produces 9to9-opencode-memos-X.Y.Z.tgz
 ```
 
 `package.json` points `main`/`exports` at `dist/index.js` and `prepublishOnly` builds automatically before publish.
