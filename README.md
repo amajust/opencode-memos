@@ -44,8 +44,7 @@ No manual "remember this" prompts. No extra tools to call. It just happens.
 
 ```
                  ┌─────────────────────────────┐
- user message ──▶│ experimental.chat.system.   │
-                 │ transform                   │
+ user message ──▶│ session hook: "context"     │
                  │  → find last user message   │
                  │  → POST /search/memory      │
                  │  → append "## MemOS recall" │
@@ -61,8 +60,8 @@ No manual "remember this" prompts. No extra tools to call. It just happens.
                  └─────────────────────────────┘
 ```
 
-1. **Recall** (`experimental.chat.system.transform`): reads the session messages, takes the latest user message as the query, calls `POST /search/memory`, and appends a formatted `## MemOS recall` block to `output.system`.
-2. **Add** (`session.idle`): reads the session messages, sends only the **new** messages since the last sync (per-session cursor), and updates the cursor on success.
+1. **Recall** (`ctx.session.hook("context")`): reads the session messages, takes the latest user message as the query, calls `POST /search/memory`, and appends a formatted `## MemOS recall` block to `event.system`.
+2. **Add** (`session.idle` event): reads the session messages, sends only the **new** messages since the last sync (per-session cursor), and updates the cursor on success.
 
 Both steps are **fail-open**: network errors, timeouts, or bad responses are logged and never break the session.
 
@@ -73,7 +72,7 @@ Both steps are **fail-open**: network errors, timeouts, or bad responses are log
 | Capability | Official MemOS Cloud (OpenClaw) | This plugin (opencode) |
 |---|---|---|
 | Host | OpenClaw / Moltbot / ClawDBot | **opencode** |
-| Recall / inject | `before_prompt_build` → `/search/memory` | `experimental.chat.system.transform` → `/search/memory` ✅ |
+| Recall / inject | `before_prompt_build` → `/search/memory` | `session.hook("context")` → `/search/memory` ✅ |
 | Add | `agent_end` → `/add/message` | `session.idle` → `/add/message` ✅ |
 | Auth | `Authorization: Token <key>` | same ✅ |
 | Conversation id | `md5(user_id + "\n" + first message)` | same ✅ |
@@ -88,12 +87,12 @@ The **core lifecycle is equivalent**. Host-specific extras (config UI, multi-age
 
 ## Requirements
 
-- [opencode](https://opencode.ai) (plugin hooks `experimental.chat.system.transform` and `session.idle`)
+- [opencode](https://opencode.ai) **v2.x or newer** (V2 plugin API: `Plugin.define` with `id` + `setup`; V1 plugins no longer load)
 - A MemOS Cloud API key (`mpg-…`) — https://memos-dashboard.openmem.net/cn/apikeys/
 - A `MEMOS_USER_ID` (typically your email)
 - Node/Bun runtime as used by opencode (the plugin only uses `node:` builtins and global `fetch`)
 
-No npm dependencies.
+Runtime dependencies: `@opencode/plugin` (the V2 plugin SDK, declared in `package.json`).
 
 ---
 
@@ -106,40 +105,42 @@ Install from the npm registry (name on npm: `@9to9/opencode-memos`) and referenc
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    [
-      "@9to9/opencode-memos",
-      {
+  "plugins": [
+    {
+      "package": "@9to9/opencode-memos@latest",
+      "options": {
         "match": ["kirimwa"],
         "knowledgebaseIds": ["base-xxxxxxxx"],
         "tags": ["kirimwa", "opencode"]
       }
-    ]
+    }
   ]
 }
 ```
 
-Pin a version with `"@9to9/opencode-memos@0.1.0"`.
+Pin a version with `"package": "@9to9/opencode-memos@0.2.0"`.
 
-### Option B — local file (development / private)
+### Option B — local directory (development / private)
+
+V2 loads local plugins from **directories** (a single `.ts` file is skipped), so point at the cloned repo:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    [
-      "file:///Users/ama/Repositories/opencode-memory-sync/index.ts",
-      {
+  "plugins": [
+    {
+      "package": "/Users/ama/Repositories/opencode-memory-sync",
+      "options": {
         "match": ["kirimwa"],
         "knowledgebaseIds": ["base-xxxxxxxx"],
         "tags": ["kirimwa", "opencode"]
       }
-    ]
+    }
   ]
 }
 ```
 
-> Prefer a stable location (clone somewhere permanent) — the `file://` path must resolve after a restart.
+> Prefer a stable location (clone somewhere permanent) — the path must resolve after a restart, and `npm run build` must have produced `dist/index.js`.
 
 Then **restart opencode** (plugins load at startup; config is not hot-reloaded).
 
@@ -161,13 +162,15 @@ The plugin also needs a `memos-mcp` entry so it can read credentials (see [Crede
 }
 ```
 
-> Prefer a stable location for the file (e.g. clone the repo somewhere permanent) — the `file://` path must resolve after a restart.
+> The local directory must stay in place (clone somewhere permanent) so the path resolves after a restart.
+
+Changes under the config directory are watched; after editing `opencode.json` the plugin list reloads automatically (`opencode service restart` if it does not).
 
 ---
 
 ## Configuration
 
-Options are passed as the second element of the plugin tuple. All are optional.
+Options are passed in the entry's `options` object. All are optional.
 
 ### Options
 
@@ -277,9 +280,10 @@ Delete `state.json` to force a full re-sync of new sessions; delete `plugin.log`
 ## Troubleshooting
 
 **Nothing happens / no log file**
-- Did you restart opencode after editing `opencode.json`?
-- Verify the `file://` path exists and is a `.ts` file.
+- Did you restart (or reload) opencode after editing `opencode.json`?
+- Verify the configured package/directory path exists and `dist/index.js` is built (`npm run build`).
 - Check `~/.local/share/opencode-memory-sync/plugin.log`.
+- Check the opencode server log for `failed to load plugin target=@9to9/opencode-memos` — V2 requires the default export to be `{ id, setup }`.
 
 **`add/message failed (401)`**
 - Wrong/expired `MEMOS_API_KEY`, or key not set in the `memos-mcp` env / `MEMOS_API_KEY`.
@@ -301,17 +305,15 @@ Delete `state.json` to force a full re-sync of new sessions; delete `plugin.log`
 
 ## Development
 
-The plugin has no dependencies and uses only `node:` builtins + global `fetch`.
+The plugin uses only `node:` builtins + global `fetch`, plus the V2 plugin SDK (`@opencode/plugin`, bundled by esbuild via `--external`, resolved from `node_modules` at runtime).
 
-Quick load check (Node with TS type stripping, e.g. Node 22+):
+Quick load check:
 
 ```bash
-node --input-type=module -e "import('file://'"$PWD"'/index.ts').then(m=>console.log(typeof m.default))"
+npm run check    # builds dist/index.js and verifies the V2 default export
 ```
 
-It should print `function`.
-
-Hooks rely on the `@opencode-ai/plugin` types but do **not** import them at runtime (type-only), so no install is needed inside this repo.
+It should print `plugin ok: opencode-memos`. The default export must be an object with `id` and `setup` — a plain function (the V1 shape) fails to load in OpenCode 2.x with `Plugin must export a default definition with an id and an effect or setup function.`
 
 ---
 
@@ -340,7 +342,7 @@ git push --follow-tags
 
 **GitHub Actions** (in `.github/workflows/`):
 
-- `ci.yml` — on push/PR: bundles with esbuild, verifies the default export, and runs `npm pack --dry-run`.
+- `ci.yml` — on push/PR: bundles with esbuild, verifies the V2 default export (`id` + `setup`), and runs `npm pack --dry-run`.
 - `release.yml` — on `v*` tags (or manual dispatch): builds and runs `npm publish --access public` via **npm Trusted Publishing (OIDC)** — no token.
 
 To enable automated publishing, register a **Trusted Publisher** on npm for `@9to9/opencode-memos`: package **Settings → Trusted publishing → GitHub Actions**, user `amajust`, repo `opencode-memos`, workflow `release.yml`. No `NPM_TOKEN` secret is needed. No Actions are required for installation — they only automate validation and publishing.

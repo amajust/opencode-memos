@@ -15,11 +15,14 @@ jobs:
         with:
           node-version: 22
 
-      - name: Bundle plugin
-        run: npx -y esbuild index.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/index.js
+      - name: Install dependencies
+        run: npm ci
 
-      - name: Verify default export
-        run: node --input-type=module -e "import('./dist/index.js').then(m=>{if(typeof m.default!=='function'){console.error('missing default export');process.exit(1)};console.log('plugin ok')})"
+      - name: Bundle plugin
+        run: npm run build
+
+      - name: Verify V2 plugin export
+        run: node --input-type=module -e "import('./dist/index.js').then(m=>{const d=m.default;if(!d||typeof d!=='object'||!d.id||typeof d.setup!=='function'){console.error('invalid V2 plugin export');process.exit(1)};console.log('plugin ok:',d.id)})"
 
       - name: npm pack (dry run)
         run: npm pack --dry-run

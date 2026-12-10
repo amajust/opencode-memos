@@ -2,28 +2,34 @@
 /**
  * @9to9/opencode-memos
  *
- * opencode equivalent of the official MemOS Cloud lifecycle plugin:
- *   - Recall:   experimental.chat.system.transform -> POST /search/memory -> inject context
- *   - Add:      session.idle                       -> POST /add/message
+ * opencode V2 equivalent of the official MemOS Cloud lifecycle plugin:
+ *   - Recall:   session hook "context"        -> POST /search/memory -> inject context
+ *   - Add:      event "session.idle"          -> POST /add/message
+ *
+ * Requires OpenCode >= 2.x (V2 plugin API: `Plugin.define` with `id` + `setup`).
+ * V1 (`@opencode-ai/plugin`, default export function) is not supported.
  *
  * Credentials are read from the `memos-mcp` server entry in
  * ~/.config/opencode/opencode.json (or MEMOS_* env vars), so it writes to
  * whichever MemOS project that API key belongs to.
  *
  * Install (opencode.json):
- *   "plugin": [
- *     ["file:///Users/ama/Repositories/opencode-memory-sync/index.ts", {
- *       "match": ["kirimwa"],
- *       "knowledgebaseIds": ["base-..."],
- *       "tags": ["kirimwa", "opencode"]
- *     }]
+ *   "plugins": [
+ *     {
+ *       "package": "@9to9/opencode-memos@latest",
+ *       "options": {
+ *         "match": ["kirimwa"],
+ *         "knowledgebaseIds": ["base-..."],
+ *         "tags": ["kirimwa", "opencode"]
+ *       }
+ *     }
  *   ]
  *
  * Options:
- *   match[]                 only act on sessions whose worktree/dir/content contains one (ci). [] = all
+ *   match[]                 only act on sessions whose dir/canonical/content contains one (ci). [] = all
  *   knowledgebaseIds[]      KB ids passed to /search/memory
  *   allowKnowledgebaseIds[] KB ids passed to /add/message (allow_knowledgebase_ids)
- *   tags[]                  tags for /add/message
+ *   tags[]                  KB ids / tags for /add/message
  *   recallEnabled           default true
  *   addEnabled              default true
  *   memoryLimit             default 6
@@ -37,6 +43,7 @@ import { createHash } from "node:crypto"
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { Plugin } from "@opencode/plugin"
 
 const CONFIG_PATH = join(homedir(), ".config", "opencode", "opencode.json")
 const DATA_DIR = join(homedir(), ".local", "share", "opencode-memory-sync")
@@ -105,13 +112,35 @@ function saveState(s) {
   }
 }
 
-function textOf(parts) {
-  if (!Array.isArray(parts)) return ""
-  return parts
-    .filter((p) => p && p.type === "text" && typeof p.text === "string")
-    .map((p) => p.text)
-    .join("\n")
-    .trim()
+/**
+ * Flatten a V2 `session.context()` entry into `{ role, content }`.
+ * V2 returns a discriminated union (`type: "user" | "assistant" | ...`), not the
+ * V1 `{ info: { role }, parts }` shape. Returns null for entries without text
+ * (shell, compaction, idle, model-switched, ...), matching V1 behaviour where
+ * only `type === "text"` parts were captured.
+ */
+function mapMessage(m) {
+  if (!m || typeof m !== "object") return null
+  switch (m.type) {
+    case "user":
+      return { role: "user", content: String(m.text || "").trim() }
+    case "assistant": {
+      const content = (Array.isArray(m.content) ? m.content : [])
+        .filter((p) => p && (p.type === "text" || p.type === "reasoning") && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("\n")
+        .trim()
+      return { role: "assistant", content }
+    }
+    case "synthetic":
+    case "system":
+    case "skill":
+      // Notices and skill activations: keep them out of the recall query by
+      // never mapping them to role "user".
+      return { role: "system", content: String(m.text || "").trim() }
+    default:
+      return null
+  }
 }
 
 async function postJson(baseUrl, apiKey, path, body, timeoutMs) {
@@ -158,142 +187,162 @@ function formatRecall(data) {
   return out
 }
 
-export default async function plugin(input, options) {
-  const { client, directory, worktree } = input || {}
-  const opt = options || {}
-  const match = listOf(opt.match).map((s) => s.toLowerCase())
-  const knowledgebaseIds = listOf(opt.knowledgebaseIds)
-  const allowKnowledgebaseIds = listOf(opt.allowKnowledgebaseIds)
-  const tags = listOf(opt.tags)
-  const recallEnabled = opt.recallEnabled !== false
-  const addEnabled = opt.addEnabled !== false
-  const memoryLimit = Number(opt.memoryLimit) || 6
-  const preferenceLimit = Number(opt.preferenceLimit) || 5
-  const relativity = typeof opt.relativity === "number" ? opt.relativity : undefined
-  const recallThrottleMs = Number.isFinite(opt.recallThrottleMs) ? Number(opt.recallThrottleMs) : 3000
-  const recallCacheTtlMs = Number.isFinite(opt.recallCacheTtlMs) ? Number(opt.recallCacheTtlMs) : 60000
-  const timeoutMs = Number(opt.timeoutMs) || 6000
+export default Plugin.define({
+  id: "opencode-memos",
 
-  const inflight = new Set()
-  const recallCache = new Map() // sessionID -> { query, ts, block }
+  async setup(ctx) {
+    const opt = ctx.options || {}
+    const match = listOf(opt.match).map((s) => s.toLowerCase())
+    const knowledgebaseIds = listOf(opt.knowledgebaseIds)
+    const allowKnowledgebaseIds = listOf(opt.allowKnowledgebaseIds)
+    const tags = listOf(opt.tags)
+    const recallEnabled = opt.recallEnabled !== false
+    const addEnabled = opt.addEnabled !== false
+    const memoryLimit = Number(opt.memoryLimit) || 6
+    const preferenceLimit = Number(opt.preferenceLimit) || 5
+    const relativity = typeof opt.relativity === "number" ? opt.relativity : undefined
+    const recallThrottleMs = Number.isFinite(opt.recallThrottleMs) ? Number(opt.recallThrottleMs) : 3000
+    const recallCacheTtlMs = Number.isFinite(opt.recallCacheTtlMs) ? Number(opt.recallCacheTtlMs) : 60000
+    const timeoutMs = Number(opt.timeoutMs) || 6000
 
-  async function getSession(sessionID) {
-    const args = { path: { id: sessionID } }
-    if (directory) args.query = { directory }
-    const result = await client.session.messages(args)
-    const entries = Array.isArray(result) ? result : result && result.data ? result.data : []
-    const mapped = (entries || [])
-      .map((e) => ({ role: String((e && e.info && e.info.role) || ""), content: textOf(e && e.parts) }))
-      .filter((m) => m.content)
-    const hay = `${worktree || ""} ${directory || ""} ${mapped.map((m) => m.content).join(" ")}`.toLowerCase()
-    return { entries: entries || [], mapped, hay }
-  }
+    const directory = (ctx.location && ctx.location.directory) || ""
+    const canonical =
+      (ctx.location && ctx.location.project && ctx.location.project.canonical) || directory
 
-  function inScope(hay) {
-    return match.length === 0 || match.some((k) => hay.includes(k))
-  }
+    const inflight = new Set()
+    const recallCache = new Map() // sessionID -> { query, ts, block }
 
-  async function recall(sessionID) {
-    try {
-      const { apiKey, userId, baseUrl, source } = readCreds()
-      if (!apiKey || !userId) return ""
-
-      const { mapped, hay } = await getSession(sessionID)
-      if (!inScope(hay)) return ""
-      const lastUser = [...mapped].reverse().find((m) => m.role === "user")
-      if (!lastUser || !lastUser.content) return ""
-
-      const query = lastUser.content.slice(0, 1000)
-      const now = Date.now()
-      const cache = recallCache.get(sessionID)
-      if (cache && cache.query === query && now - cache.ts < recallCacheTtlMs) return cache.block
-      if (cache && now - cache.ts < recallThrottleMs) return cache.block || ""
-
-      const body = {
-        query,
-        user_id: userId,
-        memory_limit_number: memoryLimit,
-        include_preference: true,
-        preference_limit_number: preferenceLimit,
-        source,
-      }
-      if (knowledgebaseIds.length) body.knowledgebase_ids = knowledgebaseIds
-      if (typeof relativity === "number") body.relativity = relativity
-
-      const res = await postJson(baseUrl, apiKey, "/search/memory", body, timeoutMs)
-      const block = res.ok ? formatRecall(res.data) : ""
-      if (!res.ok) log(`search/memory failed (${res.status}): ${res.error}`)
-      recallCache.set(sessionID, { query, ts: now, block })
-      return block
-    } catch (e) {
-      log("recall error: " + (e instanceof Error ? e.message : String(e)))
-      return ""
+    async function getSession(sessionID) {
+      const result = await ctx.session.context({ sessionID })
+      const entries = Array.isArray(result) ? result : []
+      const mapped = entries.map(mapMessage).filter((m) => m && m.content)
+      const hay = `${directory} ${canonical} ${mapped.map((m) => m.content).join(" ")}`.toLowerCase()
+      return { entries, mapped, hay }
     }
-  }
 
-  async function add(sessionID) {
-    if (!addEnabled || !sessionID || inflight.has(sessionID)) return
-    inflight.add(sessionID)
-    try {
-      const { apiKey, userId, baseUrl, source } = readCreds()
-      if (!apiKey || !userId) return
+    function inScope(hay) {
+      return match.length === 0 || match.some((k) => hay.includes(k))
+    }
 
-      const { entries, mapped, hay } = await getSession(sessionID)
-      if (!entries.length || !inScope(hay)) return
+    async function recall(sessionID) {
+      try {
+        const { apiKey, userId, baseUrl, source } = readCreds()
+        if (!apiKey || !userId) return ""
 
-      const state = loadState()
-      const cursor = Number.isInteger(state[sessionID]) ? state[sessionID] : 0
-      if (entries.length <= cursor) return
+        const { mapped, hay } = await getSession(sessionID)
+        if (!inScope(hay)) return ""
+        const lastUser = [...mapped].reverse().find((m) => m.role === "user")
+        if (!lastUser || !lastUser.content) return ""
 
-      const firstUser = (mapped.find((m) => m.role === "user") || mapped[0]).content
-      const conversationId = createHash("md5").update(userId + "\n" + firstUser).digest("hex")
+        const query = lastUser.content.slice(0, 1000)
+        const now = Date.now()
+        const cache = recallCache.get(sessionID)
+        if (cache && cache.query === query && now - cache.ts < recallCacheTtlMs) return cache.block
+        if (cache && now - cache.ts < recallThrottleMs) return cache.block || ""
 
-      const messages = entries
-        .slice(cursor)
-        .map((e) => ({
-          role: String((e && e.info && e.info.role) || "user") || "user",
-          content: textOf(e && e.parts).slice(0, 8000),
-        }))
-        .filter((m) => m.content)
+        const body = {
+          query,
+          user_id: userId,
+          memory_limit_number: memoryLimit,
+          include_preference: true,
+          preference_limit_number: preferenceLimit,
+          source,
+        }
+        if (knowledgebaseIds.length) body.knowledgebase_ids = knowledgebaseIds
+        if (typeof relativity === "number") body.relativity = relativity
 
-      if (messages.length === 0) {
+        const res = await postJson(baseUrl, apiKey, "/search/memory", body, timeoutMs)
+        const block = res.ok ? formatRecall(res.data) : ""
+        if (!res.ok) log(`search/memory failed (${res.status}): ${res.error}`)
+        recallCache.set(sessionID, { query, ts: now, block })
+        return block
+      } catch (e) {
+        log("recall error: " + (e instanceof Error ? e.message : String(e)))
+        return ""
+      }
+    }
+
+    async function add(sessionID) {
+      if (!addEnabled || !sessionID || inflight.has(sessionID)) return
+      inflight.add(sessionID)
+      try {
+        const { apiKey, userId, baseUrl, source } = readCreds()
+        if (!apiKey || !userId) return
+
+        const { entries, mapped, hay } = await getSession(sessionID)
+        if (!entries.length || !inScope(hay)) return
+
+        const state = loadState()
+        const cursor = Number.isInteger(state[sessionID]) ? state[sessionID] : 0
+        if (entries.length <= cursor) return
+
+        const firstUser = (mapped.find((m) => m.role === "user") || mapped[0]).content
+        const conversationId = createHash("md5").update(userId + "\n" + firstUser).digest("hex")
+
+        const messages = entries
+          .slice(cursor)
+          .map(mapMessage)
+          .filter((m) => m && m.content && (m.role === "user" || m.role === "assistant"))
+          .map((m) => ({ role: m.role, content: m.content.slice(0, 8000) }))
+
+        if (messages.length === 0) {
+          state[sessionID] = entries.length
+          saveState(state)
+          return
+        }
+
+        const body = { user_id: userId, conversation_id: conversationId, messages, source }
+        if (tags.length) body.tags = tags
+        if (allowKnowledgebaseIds.length) body.allow_knowledgebase_ids = allowKnowledgebaseIds
+
+        const res = await postJson(baseUrl, apiKey, "/add/message", body, timeoutMs)
+        if (!res.ok) {
+          log(`add/message failed (${res.status}): ${res.error}`)
+          return
+        }
         state[sessionID] = entries.length
         saveState(state)
-        return
+        log(`synced ${messages.length} message(s) session=${sessionID}`)
+      } catch (e) {
+        log("add error: " + (e instanceof Error ? e.message : String(e)))
+      } finally {
+        inflight.delete(sessionID)
       }
-
-      const body = { user_id: userId, conversation_id: conversationId, messages, source }
-      if (tags.length) body.tags = tags
-      if (allowKnowledgebaseIds.length) body.allow_knowledgebase_ids = allowKnowledgebaseIds
-
-      const res = await postJson(baseUrl, apiKey, "/add/message", body, timeoutMs)
-      if (!res.ok) {
-        log(`add/message failed (${res.status}): ${res.error}`)
-        return
-      }
-      state[sessionID] = entries.length
-      saveState(state)
-      log(`synced ${messages.length} message(s) session=${sessionID}`)
-    } catch (e) {
-      log("add error: " + (e instanceof Error ? e.message : String(e)))
-    } finally {
-      inflight.delete(sessionID)
     }
-  }
 
-  return {
-    "experimental.chat.system.transform": async (hookInput, output) => {
+    // --- Recall: inject MemOS context into every model request -----------------
+    const contextHook = await ctx.session.hook("context", async (event) => {
       if (!recallEnabled) return
-      const sessionID = hookInput && hookInput.sessionID
-      if (!sessionID || !output || !Array.isArray(output.system)) return
+      const sessionID = event && event.sessionID
+      if (!sessionID || !Array.isArray(event.system)) return
       const block = await recall(sessionID)
-      if (block) output.system.push(block)
-    },
+      if (block) event.system.push({ type: "text", text: block })
+    })
 
-    event: async ({ event }) => {
-      if (!event || event.type !== "session.idle") return
-      const sessionID = event.properties && event.properties.sessionID
-      if (sessionID) await add(sessionID)
-    },
-  }
-}
+    // --- Add: sync the conversation to MemOS when a session goes idle ---------
+    const controller = new AbortController()
+    void (async () => {
+      try {
+        for await (const ev of ctx.event.subscribe({
+          types: ["session.idle"],
+          signal: controller.signal,
+        })) {
+          const sessionID = ev && ev.data && ev.data.sessionID
+          if (sessionID) await add(sessionID)
+        }
+      } catch (e) {
+        // Aborted during cleanup is expected; anything else is worth logging.
+        if (!controller.signal.aborted) {
+          log("event subscription error: " + (e instanceof Error ? e.message : String(e)))
+        }
+      }
+    })()
+
+    log(`loaded (dir=${directory})`)
+
+    return () => {
+      controller.abort()
+      return contextHook.dispose().catch(() => {})
+    }
+  },
+})
