@@ -3,11 +3,20 @@
  * @9to9/opencode-memos
  *
  * opencode V2 equivalent of the official MemOS Cloud lifecycle plugin:
- *   - Recall:   session hook "context"        -> POST /search/memory -> inject context
- *   - Add:      event "session.idle"          -> POST /add/message
+ *   - Recall:   session hook "context"              -> POST /search/memory -> inject context
+ *   - Add:      event "session.execution.succeeded" -> POST /add/message
  *
  * Requires OpenCode >= 2.x (V2 plugin API: `Plugin.define` with `id` + `setup`).
  * V1 (`@opencode-ai/plugin`, default export function) is not supported.
+ *
+ * Patched 2026-12-17 (upstream 0.2.0 + https://github.com/amajust/opencode-memos/pull/2):
+ *   1. OpenCode V2 dev never emits `session.idle`; a completed turn emits
+ *      `session.execution.succeeded`. Subscribe to both, so writes actually happen.
+ *   2. Events are broadcast to *every* plugin instance (one per known location),
+ *      so `add()` takes a per-session file lock and re-reads the cursor inside it.
+ *      Without this, a single turn is written once per instance.
+ *   3. A 200 response with `code !== 0` is an API-level failure; the cursor must
+ *      not advance, otherwise the turn is silently dropped.
  *
  * Credentials are read from the `memos-mcp` server entry in
  * ~/.config/opencode/opencode.json (or MEMOS_* env vars), so it writes to
@@ -40,7 +49,7 @@
  *   timeoutMs               HTTP timeout (default 6000)
  */
 import { createHash } from "node:crypto"
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { Plugin } from "@opencode/plugin"
@@ -49,6 +58,9 @@ const CONFIG_PATH = join(homedir(), ".config", "opencode", "opencode.json")
 const DATA_DIR = join(homedir(), ".local", "share", "opencode-memory-sync")
 const STATE_PATH = join(DATA_DIR, "state.json")
 const LOG_PATH = join(DATA_DIR, "plugin.log")
+const LOCK_DIR = join(DATA_DIR, "locks")
+const RECALL_MARKER = "## MemOS recall"
+const STALE_LOCK_MS = 30_000
 
 function ensureDir() {
   try {
@@ -157,7 +169,19 @@ async function postJson(baseUrl, apiKey, path, body, timeoutMs) {
       const text = await res.text().catch(() => "")
       return { ok: false, status: res.status, error: text.slice(0, 300) }
     }
-    return { ok: true, data: await res.json().catch(() => null) }
+    const data = await res.json().catch(() => null)
+    // MemOS answers HTTP 200 with a non-zero `code` for API-level failures
+    // (key scope, quota, malformed payload). Those must not advance the cursor.
+    if (data && typeof data.code === "number" && data.code !== 0) {
+      const detail = String(data.message || data.msg || data.error || "")
+      return {
+        ok: false,
+        status: res.status,
+        code: data.code,
+        error: ("code " + data.code + (detail ? ": " + detail : "")).slice(0, 300),
+      }
+    }
+    return { ok: true, data }
   } catch (e) {
     return { ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }
   } finally {
@@ -185,6 +209,46 @@ function formatRecall(data) {
     total += line.length
   }
   return out
+}
+
+/**
+ * Cross-process per-session lock. One plugin instance exists per known location,
+ * and every instance receives the same turn-completion event, so without this
+ * the same turn would be posted once per instance.
+ */
+function acquireLock(sessionID) {
+  try {
+    mkdirSync(LOCK_DIR, { recursive: true })
+    const safe = String(sessionID).replace(/[^a-zA-Z0-9._-]/g, "_")
+    const path = join(LOCK_DIR, safe + ".lock")
+    const take = () => {
+      const fd = openSync(path, "wx")
+      closeSync(fd)
+      return () => {
+        try {
+          unlinkSync(path)
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    try {
+      return take()
+    } catch {
+      try {
+        // Break locks left behind by a crashed instance.
+        if (Date.now() - statSync(path).mtimeMs > STALE_LOCK_MS) {
+          unlinkSync(path)
+          return take()
+        }
+      } catch {
+        /* ignore */
+      }
+      return null
+    }
+  } catch {
+    return null
+  }
 }
 
 export default Plugin.define({
@@ -262,16 +326,25 @@ export default Plugin.define({
       }
     }
 
-    async function add(sessionID) {
+    async function add(sessionID, trigger) {
       if (!addEnabled || !sessionID || inflight.has(sessionID)) return
       inflight.add(sessionID)
+      let release = null
       try {
         const { apiKey, userId, baseUrl, source } = readCreds()
         if (!apiKey || !userId) return
 
+        release = acquireLock(sessionID)
+        if (!release) {
+          log(`add skipped (lock busy) session=${sessionID} trigger=${trigger}`)
+          return
+        }
+
         const { entries, mapped, hay } = await getSession(sessionID)
         if (!entries.length || !inScope(hay)) return
 
+        // Re-read the cursor inside the lock: a sibling instance may have written
+        // this very turn while we were waiting for the lock.
         const state = loadState()
         const cursor = Number.isInteger(state[sessionID]) ? state[sessionID] : 0
         if (entries.length <= cursor) return
@@ -302,10 +375,11 @@ export default Plugin.define({
         }
         state[sessionID] = entries.length
         saveState(state)
-        log(`synced ${messages.length} message(s) session=${sessionID}`)
+        log(`synced ${messages.length} message(s) session=${sessionID} trigger=${trigger}`)
       } catch (e) {
         log("add error: " + (e instanceof Error ? e.message : String(e)))
       } finally {
+        if (release) release()
         inflight.delete(sessionID)
       }
     }
@@ -315,20 +389,32 @@ export default Plugin.define({
       if (!recallEnabled) return
       const sessionID = event && event.sessionID
       if (!sessionID || !Array.isArray(event.system)) return
+      // Several instances may observe the same request; inject only once.
+      if (
+        event.system.some(
+          (part) => part && typeof part.text === "string" && part.text.includes(RECALL_MARKER),
+        )
+      ) {
+        return
+      }
       const block = await recall(sessionID)
       if (block) event.system.push({ type: "text", text: block })
     })
 
-    // --- Add: sync the conversation to MemOS when a session goes idle ---------
+    // --- Add: sync the conversation to MemOS when a turn finishes --------------
+    // V2 dev does not emit "session.idle" for a completed turn; the terminal
+    // event is "session.execution.succeeded". Keep "session.idle" for builds that
+    // still emit it. Failed turns are intentionally not stored (they would keep
+    // unanswered user messages).
     const controller = new AbortController()
     void (async () => {
       try {
         for await (const ev of ctx.event.subscribe({
-          types: ["session.idle"],
+          types: ["session.execution.succeeded", "session.idle"],
           signal: controller.signal,
         })) {
           const sessionID = ev && ev.data && ev.data.sessionID
-          if (sessionID) await add(sessionID)
+          if (sessionID) await add(sessionID, ev && ev.type)
         }
       } catch (e) {
         // Aborted during cleanup is expected; anything else is worth logging.
