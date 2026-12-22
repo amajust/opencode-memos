@@ -25,8 +25,11 @@ jobs:
       - name: Upgrade npm (trusted publishing needs >= 11.5.1)
         run: npm install -g npm@latest
 
-      - name: Build
-        run: npm run build
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build and verify
+        run: npm run check && npm test
 
       - name: Publish to npm (Trusted Publishing / OIDC)
         run: npm publish --access public

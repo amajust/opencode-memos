@@ -9,18 +9,9 @@
  * Requires OpenCode >= 2.x (V2 plugin API: `Plugin.define` with `id` + `setup`).
  * V1 (`@opencode-ai/plugin`, default export function) is not supported.
  *
- * Patched 2026-12-17 (upstream 0.2.0 + https://github.com/amajust/opencode-memos/pull/2):
- *   1. OpenCode V2 dev never emits `session.idle`; a completed turn emits
- *      `session.execution.succeeded`. Subscribe to both, so writes actually happen.
- *   2. Events are broadcast to *every* plugin instance (one per known location),
- *      so `add()` takes a per-session file lock and re-reads the cursor inside it.
- *      Without this, a single turn is written once per instance.
- *   3. A 200 response with `code !== 0` is an API-level failure; the cursor must
- *      not advance, otherwise the turn is silently dropped.
- *
  * Credentials are read from the `memos-mcp` server entry in
- * ~/.config/opencode/opencode.json (or MEMOS_* env vars), so it writes to
- * whichever MemOS project that API key belongs to.
+ * ~/.config/opencode/opencode.json (or opencode.jsonc / MEMOS_* env vars), so
+ * it writes to whichever MemOS project that API key belongs to.
  *
  * Install (opencode.json):
  *   "plugins": [
@@ -35,7 +26,7 @@
  *   ]
  *
  * Options:
- *   match[]                 only act on sessions whose dir/canonical/content contains one (ci). [] = all
+ *   match[]                 only act on sessions whose dir/canonical/title/content contains one (ci). [] = all
  *   knowledgebaseIds[]      KB ids passed to /search/memory
  *   allowKnowledgebaseIds[] KB ids passed to /add/message (allow_knowledgebase_ids)
  *   tags[]                  KB ids / tags for /add/message
@@ -46,25 +37,53 @@
  *   relativity              optional 0..1
  *   recallThrottleMs        min gap between searches per session (default 3000)
  *   recallCacheTtlMs        reuse identical query result (default 60000)
- *   timeoutMs               HTTP timeout (default 6000)
+ *   timeoutMs               HTTP timeout for recall (default 6000)
+ *   addTimeoutMs            HTTP timeout for add/message (default max(timeoutMs, 20000))
  */
 import { createHash } from "node:crypto"
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { Plugin } from "@opencode/plugin"
 
-const CONFIG_PATH = join(homedir(), ".config", "opencode", "opencode.json")
-const DATA_DIR = join(homedir(), ".local", "share", "opencode-memory-sync")
-const STATE_PATH = join(DATA_DIR, "state.json")
-const LOG_PATH = join(DATA_DIR, "plugin.log")
-const LOCK_DIR = join(DATA_DIR, "locks")
 const RECALL_MARKER = "## MemOS recall"
-const STALE_LOCK_MS = 30_000
+const STALE_LOCK_MS = 60_000
+const MAX_MESSAGE_CHARS = 8_000
+const MAX_BATCH_MESSAGES = 10
+const MAX_BATCH_CHARS = 16_000
+const MAX_RECALL_ITEM_CHARS = 1_500
+const MAX_RECALL_TOTAL_CHARS = 6_000
+const RECENT_IDS_WINDOW = 8
 
-function ensureDir() {
+function getDataDir() {
+  return process.env.MEMOS_DATA_DIR || join(homedir(), ".local", "share", "opencode-memory-sync")
+}
+
+function getConfigCandidates() {
+  if (process.env.OPENCODE_CONFIG_PATH) return [process.env.OPENCODE_CONFIG_PATH]
+  const dirs = []
+  if (process.env.XDG_CONFIG_HOME) dirs.push(join(process.env.XDG_CONFIG_HOME, "opencode"))
+  dirs.push(join(homedir(), ".config", "opencode"))
+  const out = []
+  for (const d of dirs) {
+    out.push(join(d, "opencode.json"), join(d, "opencode.jsonc"))
+  }
+  return out
+}
+
+function ensureDir(dir = getDataDir()) {
   try {
-    mkdirSync(DATA_DIR, { recursive: true })
+    mkdirSync(dir, { recursive: true })
   } catch {
     /* ignore */
   }
@@ -72,8 +91,9 @@ function ensureDir() {
 
 function log(msg) {
   try {
-    ensureDir()
-    appendFileSync(LOG_PATH, `[${new Date().toISOString()}] ${msg}\n`)
+    const dir = getDataDir()
+    ensureDir(dir)
+    appendFileSync(join(dir, "plugin.log"), `[${new Date().toISOString()}] ${msg}\n`)
   } catch {
     /* never break the session */
   }
@@ -83,32 +103,81 @@ function listOf(v) {
   return Array.isArray(v) ? v.map((s) => String(s)).filter(Boolean) : []
 }
 
+function normDir(d) {
+  return String(d || "").replace(/\/+$/, "")
+}
+
+/**
+ * Strip `//` and block comments outside JSON string literals, plus trailing
+ * commas before `}` or `]`, so OpenCode JSONC configs parse cleanly.
+ */
+function parseJsonc(raw) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    const next = raw[i + 1]
+    if (inStr) {
+      out += ch
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      out += ch
+      continue
+    }
+    if (ch === "/" && next === "/") {
+      while (i < raw.length && raw[i] !== "\n") i++
+      out += "\n"
+      continue
+    }
+    if (ch === "/" && next === "*") {
+      i += 2
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i++
+      i++
+      continue
+    }
+    out += ch
+  }
+  return JSON.parse(out.replace(/,\s*([}\]])/g, "$1"))
+}
+
 function readCreds() {
   let apiKey = process.env.MEMOS_API_KEY || ""
   let userId = process.env.MEMOS_USER_ID || ""
   let baseUrl = process.env.MEMOS_BASE_URL || ""
-  let source = process.env.MEMOS_SOURCE || "MEMOS"
-  try {
-    const cfg = JSON.parse(readFileSync(CONFIG_PATH, "utf8"))
-    const env = (cfg && cfg.mcp && cfg.mcp["memos-mcp"] && cfg.mcp["memos-mcp"].environment) || {}
-    apiKey = apiKey || env.MEMOS_API_KEY || ""
-    userId = userId || env.MEMOS_USER_ID || ""
-    baseUrl = baseUrl || env.MEMOS_BASE_URL || ""
-    source = process.env.MEMOS_SOURCE || env.MEMOS_SOURCE || source
-  } catch (e) {
-    log("config read failed: " + (e instanceof Error ? e.message : String(e)))
+  let source = process.env.MEMOS_SOURCE || ""
+
+  for (const cfgPath of getConfigCandidates()) {
+    if (!existsSync(cfgPath)) continue
+    try {
+      const cfg = parseJsonc(readFileSync(cfgPath, "utf8"))
+      const env = (cfg && cfg.mcp && cfg.mcp["memos-mcp"] && cfg.mcp["memos-mcp"].environment) || {}
+      apiKey = apiKey || env.MEMOS_API_KEY || ""
+      userId = userId || env.MEMOS_USER_ID || ""
+      baseUrl = baseUrl || env.MEMOS_BASE_URL || ""
+      source = source || env.MEMOS_SOURCE || ""
+      break
+    } catch (e) {
+      log(`config read failed (${cfgPath}): ${e instanceof Error ? e.message : String(e)}`)
+    }
   }
+
   return {
     apiKey,
     userId,
     baseUrl: (baseUrl || "https://memos.memtensor.cn/api/openmem/v1").replace(/\/+$/, ""),
-    source,
+    source: source || "MEMOS",
   }
 }
 
 function loadState() {
   try {
-    const j = JSON.parse(readFileSync(STATE_PATH, "utf8"))
+    const j = JSON.parse(readFileSync(join(getDataDir(), "state.json"), "utf8"))
     return j && typeof j === "object" ? j : {}
   } catch {
     return {}
@@ -117,19 +186,79 @@ function loadState() {
 
 function saveState(s) {
   try {
-    ensureDir()
-    writeFileSync(STATE_PATH, JSON.stringify(s))
+    const dir = getDataDir()
+    ensureDir(dir)
+    writeFileSync(join(dir, "state.json"), JSON.stringify(s))
   } catch (e) {
     log("state save failed: " + (e instanceof Error ? e.message : String(e)))
+  }
+}
+
+function normalizeStateEntry(raw) {
+  if (Number.isInteger(raw) && raw >= 0) {
+    return { cursor: raw, ids: [], conversationId: "" }
+  }
+  if (raw && typeof raw === "object") {
+    const ids = Array.isArray(raw.ids)
+      ? raw.ids.filter((id) => typeof id === "string" && id)
+      : typeof raw.lastId === "string" && raw.lastId
+        ? [raw.lastId]
+        : []
+    return {
+      cursor: Number.isInteger(raw.cursor) && raw.cursor >= 0 ? raw.cursor : 0,
+      ids,
+      conversationId: typeof raw.conversationId === "string" ? raw.conversationId : "",
+    }
+  }
+  return { cursor: 0, ids: [], conversationId: "" }
+}
+
+/**
+ * Determine the first unsynced index in `entries`, resilient to both turn
+ * reverts and context compaction (which shrink `entries.length`).
+ */
+function resolveStartIndex(entries, rec) {
+  if (rec.ids.length > 0) {
+    for (let k = rec.ids.length - 1; k >= 0; k--) {
+      const targetId = rec.ids[k]
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i] && entries[i].id === targetId) return i + 1
+      }
+    }
+    // None of the recent synced IDs exist in `entries`: context was compacted
+    // past the recent window (or completely reset). Resume after the latest
+    // compaction boundary so new turns keep syncing.
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i] && entries[i].type === "compaction") return i + 1
+    }
+    return rec.cursor <= entries.length ? rec.cursor : 0
+  }
+  if (rec.cursor <= entries.length) return rec.cursor
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i] && entries[i].type === "compaction") return i + 1
+  }
+  return 0
+}
+
+function buildStateEntry(entries, endIdx, conversationId) {
+  const sliceStart = Math.max(0, endIdx - RECENT_IDS_WINDOW)
+  const ids = entries
+    .slice(sliceStart, endIdx)
+    .map((e) => (e && typeof e.id === "string" ? e.id : ""))
+    .filter(Boolean)
+  return {
+    cursor: endIdx,
+    lastId: ids[ids.length - 1] || "",
+    ids,
+    conversationId,
   }
 }
 
 /**
  * Flatten a V2 `session.context()` entry into `{ role, content }`.
  * V2 returns a discriminated union (`type: "user" | "assistant" | ...`), not the
- * V1 `{ info: { role }, parts }` shape. Returns null for entries without text
- * (shell, compaction, idle, model-switched, ...), matching V1 behaviour where
- * only `type === "text"` parts were captured.
+ * V1 `{ info: { role }, parts }` shape. Only `type === "text"` assistant parts
+ * are captured (excluding internal `reasoning` scratchpad and tool outputs).
  */
 function mapMessage(m) {
   if (!m || typeof m !== "object") return null
@@ -138,7 +267,7 @@ function mapMessage(m) {
       return { role: "user", content: String(m.text || "").trim() }
     case "assistant": {
       const content = (Array.isArray(m.content) ? m.content : [])
-        .filter((p) => p && (p.type === "text" || p.type === "reasoning") && typeof p.text === "string")
+        .filter((p) => p && p.type === "text" && typeof p.text === "string")
         .map((p) => p.text)
         .join("\n")
         .trim()
@@ -153,6 +282,24 @@ function mapMessage(m) {
     default:
       return null
   }
+}
+
+function extractLastUserFromHookMessages(messages) {
+  if (!Array.isArray(messages)) return ""
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m || m.role !== "user") continue
+    if (typeof m.content === "string" && m.content.trim()) return m.content.trim()
+    if (Array.isArray(m.content)) {
+      const text = m.content
+        .filter((p) => p && p.type === "text" && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("\n")
+        .trim()
+      if (text) return text
+    }
+  }
+  return ""
 }
 
 async function postJson(baseUrl, apiKey, path, body, timeoutMs) {
@@ -189,38 +336,83 @@ async function postJson(baseUrl, apiKey, path, body, timeoutMs) {
   }
 }
 
-function formatRecall(data) {
-  const mem = Array.isArray(data && data.memory_detail_list)
-    ? data.memory_detail_list.map((x) => x && x.memory_value)
+/**
+ * Unwrap MemOS `{ code: 0, data: { memory_detail_list, preference_detail_list } }`
+ * envelope (while still accepting flat objects for backwards compatibility).
+ */
+function formatRecall(raw) {
+  const payload =
+    raw && typeof raw === "object" && raw.data && typeof raw.data === "object" && !Array.isArray(raw.data)
+      ? raw.data
+      : raw
+  const mem = Array.isArray(payload && payload.memory_detail_list)
+    ? payload.memory_detail_list.map((x) => x && x.memory_value)
     : []
-  const pref = Array.isArray(data && data.preference_detail_list)
-    ? data.preference_detail_list.map((x) => x && (x.memory_value || x.preference))
+  const pref = Array.isArray(payload && payload.preference_detail_list)
+    ? payload.preference_detail_list.map((x) => x && (x.preference || x.memory_value))
     : []
-  const items = [...mem, ...pref].map((s) => String(s || "").trim()).filter(Boolean)
+  const seen = new Set()
+  const items = []
+  for (const s of [...mem, ...pref]) {
+    const clean = String(s || "").trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    items.push(clean)
+  }
   if (items.length === 0) return ""
 
   let out =
     "\n## MemOS recall\nRelevant memories from prior sessions. Use only if relevant to the current request; if they conflict with the user's latest message, prefer the user's message.\n"
   let total = 0
   for (const it of items) {
-    const line = "- " + it.replace(/\s+/g, " ").slice(0, 600) + "\n"
-    if (total + line.length > 4000) break
+    const line = "- " + it.replace(/\s+/g, " ").slice(0, MAX_RECALL_ITEM_CHARS) + "\n"
+    if (total + line.length > MAX_RECALL_TOTAL_CHARS) break
     out += line
     total += line.length
   }
   return out
 }
 
+function buildMessageBatches(entries, startIdx) {
+  const batches = []
+  let current = []
+  let currentChars = 0
+  let lastEntryIdx = startIdx
+
+  for (let i = startIdx; i < entries.length; i++) {
+    const m = mapMessage(entries[i])
+    lastEntryIdx = i + 1
+    if (!m || !m.content || (m.role !== "user" && m.role !== "assistant")) continue
+    const content = m.content.slice(0, MAX_MESSAGE_CHARS)
+    if (
+      current.length > 0 &&
+      (current.length >= MAX_BATCH_MESSAGES || currentChars + content.length > MAX_BATCH_CHARS)
+    ) {
+      batches.push({ messages: current, endIdx: i })
+      current = []
+      currentChars = 0
+    }
+    current.push({ role: m.role, content })
+    currentChars += content.length
+  }
+
+  if (current.length > 0) {
+    batches.push({ messages: current, endIdx: lastEntryIdx })
+  }
+  return batches
+}
+
 /**
  * Cross-process per-session lock. One plugin instance exists per known location,
  * and every instance receives the same turn-completion event, so without this
- * the same turn would be posted once per instance.
+ * the same turn could be posted more than once.
  */
 function acquireLock(sessionID) {
   try {
-    mkdirSync(LOCK_DIR, { recursive: true })
+    const lockDir = join(getDataDir(), "locks")
+    mkdirSync(lockDir, { recursive: true })
     const safe = String(sessionID).replace(/[^a-zA-Z0-9._-]/g, "_")
-    const path = join(LOCK_DIR, safe + ".lock")
+    const path = join(lockDir, safe + ".lock")
     const take = () => {
       const fd = openSync(path, "wx")
       closeSync(fd)
@@ -268,37 +460,80 @@ export default Plugin.define({
     const recallThrottleMs = Number.isFinite(opt.recallThrottleMs) ? Number(opt.recallThrottleMs) : 3000
     const recallCacheTtlMs = Number.isFinite(opt.recallCacheTtlMs) ? Number(opt.recallCacheTtlMs) : 60000
     const timeoutMs = Number(opt.timeoutMs) || 6000
+    const addTimeoutMs = Number(opt.addTimeoutMs) || Math.max(timeoutMs, 20000)
 
-    const directory = (ctx.location && ctx.location.directory) || ""
+    const directory = normDir(ctx.location && ctx.location.directory)
     const canonical =
-      (ctx.location && ctx.location.project && ctx.location.project.canonical) || directory
+      normDir(ctx.location && ctx.location.project && ctx.location.project.canonical) || directory
 
     const inflight = new Set()
     const recallCache = new Map() // sessionID -> { query, ts, block }
+    const sessionMetaCache = new Map() // sessionID -> { dir, title }
 
-    async function getSession(sessionID) {
+    async function getSessionMeta(sessionID) {
+      if (sessionMetaCache.has(sessionID)) return sessionMetaCache.get(sessionID)
+      if (!ctx.session || typeof ctx.session.get !== "function") return { dir: "", title: "" }
+      try {
+        const info = await ctx.session.get({ sessionID })
+        const meta = {
+          dir: normDir(info && info.location && info.location.directory),
+          title: (info && info.title) || "",
+        }
+        if (meta.dir || meta.title) sessionMetaCache.set(sessionID, meta)
+        return meta
+      } catch {
+        return { dir: "", title: "" }
+      }
+    }
+
+    async function getSession(sessionID, extraDir = "") {
+      const meta = await getSessionMeta(sessionID)
+      const ownerDir = normDir(extraDir) || meta.dir || ""
       const result = await ctx.session.context({ sessionID })
       const entries = Array.isArray(result) ? result : []
       const mapped = entries.map(mapMessage).filter((m) => m && m.content)
-      const hay = `${directory} ${canonical} ${mapped.map((m) => m.content).join(" ")}`.toLowerCase()
-      return { entries, mapped, hay }
+      const switchedDirs = entries
+        .filter((e) => e && e.type === "location-switched" && e.location && e.location.directory)
+        .map((e) => e.location.directory)
+      const sessionDir = ownerDir || directory
+      const sessionCanonical = sessionDir === directory ? canonical : sessionDir
+      const hay = [
+        sessionDir,
+        sessionCanonical,
+        meta.title,
+        ...switchedDirs,
+        ...mapped.map((m) => m.content),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase()
+      return { entries, mapped, hay, ownerDir }
+    }
+
+    function ownsLocation(ownerDir) {
+      const clean = normDir(ownerDir)
+      return !clean || !directory || clean === directory
     }
 
     function inScope(hay) {
       return match.length === 0 || match.some((k) => hay.includes(k))
     }
 
-    async function recall(sessionID) {
+    async function recall(sessionID, hookMessages) {
       try {
         const { apiKey, userId, baseUrl, source } = readCreds()
         if (!apiKey || !userId) return ""
 
-        const { mapped, hay } = await getSession(sessionID)
-        if (!inScope(hay)) return ""
-        const lastUser = [...mapped].reverse().find((m) => m.role === "user")
-        if (!lastUser || !lastUser.content) return ""
+        const { mapped, hay, ownerDir } = await getSession(sessionID)
+        if (!ownsLocation(ownerDir)) return ""
+        const fallbackUser = extractLastUserFromHookMessages(hookMessages)
+        if (!inScope(fallbackUser ? `${hay} ${fallbackUser.toLowerCase()}` : hay)) return ""
 
-        const query = lastUser.content.slice(0, 1000)
+        const lastUserEntry = [...mapped].reverse().find((m) => m.role === "user")
+        const userText = (lastUserEntry && lastUserEntry.content) || fallbackUser
+        if (!userText) return ""
+
+        const query = userText.slice(0, 1000)
         const now = Date.now()
         const cache = recallCache.get(sessionID)
         if (cache && cache.query === query && now - cache.ts < recallCacheTtlMs) return cache.block
@@ -326,13 +561,23 @@ export default Plugin.define({
       }
     }
 
-    async function add(sessionID, trigger) {
-      if (!addEnabled || !sessionID || inflight.has(sessionID)) return
+    async function add(sessionID, trigger, eventDir = "") {
+      if (!addEnabled || !sessionID || !ownsLocation(eventDir) || inflight.has(sessionID)) return
       inflight.add(sessionID)
       let release = null
       try {
         const { apiKey, userId, baseUrl, source } = readCreds()
         if (!apiKey || !userId) return
+
+        // Pre-check ownership and scope before touching the file lock so an
+        // unrelated location instance never starves an in-scope sibling instance.
+        const initial = await getSession(sessionID, eventDir)
+        if (!ownsLocation(initial.ownerDir) || !initial.entries.length || !inScope(initial.hay)) {
+          return
+        }
+
+        const preState = normalizeStateEntry(loadState()[sessionID])
+        if (resolveStartIndex(initial.entries, preState) >= initial.entries.length) return
 
         release = acquireLock(sessionID)
         if (!release) {
@@ -340,42 +585,53 @@ export default Plugin.define({
           return
         }
 
-        const { entries, mapped, hay } = await getSession(sessionID)
-        if (!entries.length || !inScope(hay)) return
+        const { entries, mapped, hay, ownerDir } = await getSession(sessionID, eventDir)
+        if (!ownsLocation(ownerDir) || !entries.length || !inScope(hay)) return
 
         // Re-read the cursor inside the lock: a sibling instance may have written
-        // this very turn while we were waiting for the lock.
+        // this turn while we were waiting.
         const state = loadState()
-        const cursor = Number.isInteger(state[sessionID]) ? state[sessionID] : 0
-        if (entries.length <= cursor) return
+        const rec = normalizeStateEntry(state[sessionID])
+        const startIdx = resolveStartIndex(entries, rec)
+        if (startIdx >= entries.length) return
 
-        const firstUser = (mapped.find((m) => m.role === "user") || mapped[0]).content
-        const conversationId = createHash("md5").update(userId + "\n" + firstUser).digest("hex")
+        const firstUserObj = mapped.find((m) => m.role === "user") || mapped[0]
+        const firstUser = (firstUserObj && firstUserObj.content) || sessionID
+        const conversationId =
+          rec.conversationId || createHash("md5").update(userId + "\n" + firstUser).digest("hex")
 
-        const messages = entries
-          .slice(cursor)
-          .map(mapMessage)
-          .filter((m) => m && m.content && (m.role === "user" || m.role === "assistant"))
-          .map((m) => ({ role: m.role, content: m.content.slice(0, 8000) }))
-
-        if (messages.length === 0) {
-          state[sessionID] = entries.length
+        const batches = buildMessageBatches(entries, startIdx)
+        if (batches.length === 0) {
+          state[sessionID] = buildStateEntry(entries, entries.length, conversationId)
           saveState(state)
           return
         }
 
-        const body = { user_id: userId, conversation_id: conversationId, messages, source }
-        if (tags.length) body.tags = tags
-        if (allowKnowledgebaseIds.length) body.allow_knowledgebase_ids = allowKnowledgebaseIds
+        let syncedCount = 0
+        for (const batch of batches) {
+          const body = {
+            user_id: userId,
+            conversation_id: conversationId,
+            messages: batch.messages,
+            source,
+          }
+          if (tags.length) body.tags = tags
+          if (allowKnowledgebaseIds.length) body.allow_knowledgebase_ids = allowKnowledgebaseIds
 
-        const res = await postJson(baseUrl, apiKey, "/add/message", body, timeoutMs)
-        if (!res.ok) {
-          log(`add/message failed (${res.status}): ${res.error}`)
-          return
+          const res = await postJson(baseUrl, apiKey, "/add/message", body, addTimeoutMs)
+          if (!res.ok) {
+            log(`add/message failed (${res.status}): ${res.error}`)
+            return
+          }
+          // Advance and persist cursor after each batch so partial progress is
+          // preserved and sessions never wedge on MemOS input token limits.
+          const latestState = loadState()
+          latestState[sessionID] = buildStateEntry(entries, batch.endIdx, conversationId)
+          saveState(latestState)
+          syncedCount += batch.messages.length
         }
-        state[sessionID] = entries.length
-        saveState(state)
-        log(`synced ${messages.length} message(s) session=${sessionID} trigger=${trigger}`)
+
+        log(`synced ${syncedCount} message(s) session=${sessionID} trigger=${trigger}`)
       } catch (e) {
         log("add error: " + (e instanceof Error ? e.message : String(e)))
       } finally {
@@ -397,7 +653,7 @@ export default Plugin.define({
       ) {
         return
       }
-      const block = await recall(sessionID)
+      const block = await recall(sessionID, event.messages)
       if (block) event.system.push({ type: "text", text: block })
     })
 
@@ -414,7 +670,8 @@ export default Plugin.define({
           signal: controller.signal,
         })) {
           const sessionID = ev && ev.data && ev.data.sessionID
-          if (sessionID) await add(sessionID, ev && ev.type)
+          const eventDir = (ev && ev.location && ev.location.directory) || ""
+          if (sessionID) await add(sessionID, ev && ev.type, eventDir)
         }
       } catch (e) {
         // Aborted during cleanup is expected; anything else is worth logging.

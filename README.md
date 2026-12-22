@@ -34,7 +34,7 @@ LLM sessions are stateless. Without memory, every new opencode session starts fr
 `@9to9/opencode-memos` fixes that:
 
 - **Recall** — before the model answers, it searches your MemOS project for memories relevant to the current message and injects them into the system context.
-- **Add** — when the session goes idle, it sends the new turns to MemOS, which extracts durable memories server-side.
+- **Add** — when a turn finishes (`session.execution.succeeded`, with `session.idle` fallback), it sends the new turns to MemOS, which extracts durable memories server-side.
 
 No manual "remember this" prompts. No extra tools to call. It just happens.
 
@@ -53,15 +53,15 @@ No manual "remember this" prompts. No extra tools to call. It just happens.
                                 │
                           LLM answers
                                 │
-                 ┌──────────────▼──────────────┐
-                 │ event: session.idle         │
-                 │  → read new messages        │
-                 │  → POST /add/message        │
-                 └─────────────────────────────┘
+                 ┌──────────────────────────────▼──────────────┐
+                 │ event: session.execution.succeeded / .idle  │
+                 │  → read new messages (chunked + locked)     │
+                 │  → POST /add/message                        │
+                 └─────────────────────────────────────────────┘
 ```
 
-1. **Recall** (`ctx.session.hook("context")`): reads the session messages, takes the latest user message as the query, calls `POST /search/memory`, and appends a formatted `## MemOS recall` block to `event.system`.
-2. **Add** (`session.idle` event): reads the session messages, sends only the **new** messages since the last sync (per-session cursor), and updates the cursor on success.
+1. **Recall** (`ctx.session.hook("context")`): reads the session messages, takes the latest user message as the query, calls `POST /search/memory`, unwraps MemOS's `{ code, data }` response envelope, and appends a formatted `## MemOS recall` block to `event.system` (deduplicated across plugin instances).
+2. **Add** (`session.execution.succeeded` / `session.idle` events): takes a cross-instance per-session file lock, reads only the **new** user/assistant text messages since the last sync (resilient to context compaction and turn reverts), posts them in bounded batches so large sessions never hit MemOS input token limits, and advances the cursor only when HTTP 200 and `code === 0`.
 
 Both steps are **fail-open**: network errors, timeouts, or bad responses are logged and never break the session.
 
@@ -73,7 +73,7 @@ Both steps are **fail-open**: network errors, timeouts, or bad responses are log
 |---|---|---|
 | Host | OpenClaw / Moltbot / ClawDBot | **opencode** |
 | Recall / inject | `before_prompt_build` → `/search/memory` | `session.hook("context")` → `/search/memory` ✅ |
-| Add | `agent_end` → `/add/message` | `session.idle` → `/add/message` ✅ |
+| Add | `agent_end` → `/add/message` | `session.execution.succeeded` (+ `session.idle`) → `/add/message` ✅ |
 | Auth | `Authorization: Token <key>` | same ✅ |
 | Conversation id | `md5(user_id + "\n" + first message)` | same ✅ |
 | Tags / KB ids | `tags`, `allow_knowledgebase_ids`, `knowledgebase_ids` | same ✅ |
@@ -187,7 +187,8 @@ Options are passed in the entry's `options` object. All are optional.
 | `relativity` | `number` | — | Relevance threshold `0..1` for `/search/memory`. |
 | `recallThrottleMs` | `number` | `3000` | Min gap between searches per session. |
 | `recallCacheTtlMs` | `number` | `60000` | Reuse an identical-query result for this long. |
-| `timeoutMs` | `number` | `6000` | HTTP timeout per request (both endpoints). |
+| `timeoutMs` | `number` | `6000` | HTTP timeout for `/search/memory` recall requests. |
+| `addTimeoutMs` | `number` | `max(timeoutMs, 20000)` | HTTP timeout for background `/add/message` requests. |
 
 ### Credentials
 
@@ -261,7 +262,8 @@ The plugin reads `memory_detail_list[]` and `preference_detail_list[]` from the 
 
 | Path | Purpose |
 |---|---|
-| `~/.local/share/opencode-memory-sync/state.json` | Per-session cursors (dedup) |
+| `~/.local/share/opencode-memory-sync/state.json` | Per-session cursors, recent message IDs, and `conversation_id` (dedup) |
+| `~/.local/share/opencode-memory-sync/locks/` | Per-session lock files to prevent duplicate writes across location instances |
 | `~/.local/share/opencode-memory-sync/plugin.log` | Runtime log (syncs, failures) |
 
 Delete `state.json` to force a full re-sync of new sessions; delete `plugin.log` to reset logs.

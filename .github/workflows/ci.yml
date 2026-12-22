@@ -18,11 +18,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Bundle plugin
-        run: npm run build
-
-      - name: Verify V2 plugin export
-        run: node --input-type=module -e "import('./dist/index.js').then(m=>{const d=m.default;if(!d||typeof d!=='object'||!d.id||typeof d.setup!=='function'){console.error('invalid V2 plugin export');process.exit(1)};console.log('plugin ok:',d.id)})"
+      - name: Run build, export verification, and tests
+        run: npm run check && npm test
 
       - name: npm pack (dry run)
         run: npm pack --dry-run
