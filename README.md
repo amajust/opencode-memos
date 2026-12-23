@@ -1,5 +1,7 @@
 # @9to9/opencode-memos
 
+**[English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)**
+
 > Persistent memory for [opencode](https://opencode.ai) — automatically **recalls** relevant memories before each prompt and **stores** new conversation turns after each run, backed by [MemOS Cloud](https://memos.memtensor.cn).
 
 This is the **opencode** counterpart to the official MemOS Cloud lifecycle plugin (`@memtensor/memos-cloud-openclaw-plugin`, built for OpenClaw/Moltbot/ClawDBot). It ports the same lifecycle — **recall → answer → add** — to opencode's plugin hooks.
